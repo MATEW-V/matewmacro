@@ -1,0 +1,8 @@
+path: onset
+scores: blue=0 dark=0 glow=0 onset=809 early=225
+before -> now: 25.6 ms (3 frames)
+frame -3:    -25.6 ms
+frame -2:    -15.1 ms
+frame -1:     -6.4 ms
+frame +0:      0.0 ms
+script latency, frame received -> key press starts: 0.8 ms

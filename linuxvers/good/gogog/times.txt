@@ -1,0 +1,23 @@
+path: onset (clothing)
+ctag score: 0.892 (min 0.75), color diff: 56.4 (max 35), require=False
+scores: clothing_rise=771 body_rise=2685
+before -> now: 26.6 ms (3 frames)
+frame -3:    -26.6 ms
+frame -2:    -15.0 ms
+frame -1:     -6.4 ms
+frame +0:      0.0 ms
+script latency, frame received -> key press starts: 0.9 ms
+
+history/ frames (oldest -> newest), ms relative to now:
+f00:   -126.5 ms
+f01:   -114.8 ms
+f02:   -107.2 ms
+f03:    -99.7 ms
+f04:    -81.5 ms
+f05:    -66.7 ms
+f06:    -60.2 ms
+f07:    -39.6 ms
+f08:    -26.6 ms
+f09:    -15.0 ms
+f10:     -6.4 ms
+f11:      0.0 ms
