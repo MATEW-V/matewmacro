@@ -30,7 +30,7 @@ miss_requested = False
 templates = []
 
 ### --- TINT DETECTOR CONFIG ---
-TINT_SCAN_REGION = {"left": 830, "top": 350, "width": 250, "height": 250}
+TINT_SCAN_REGION = {"left": 820, "top": 350, "width": 250, "height": 220}
 
 LAG = 3              # compare against the mask N frames ago
 CONFIRM = 1          # consecutive frames over a threshold (use 2 if misfires return)
@@ -48,7 +48,7 @@ MISS_KEY = ecodes.KEY_F9     # press when it SHOULD have fired and didn't: saves
 MISS_BUFFER_FRAMES = 150     # frames kept for that capture (~1.5 s at ~100 fps, ~28 MB of RAM)
 
 # ctag: template match of ctag.png in a fixed screen region (background thread, same system as the letter macro)
-CTAG_LOCATION = {"left": 938, "top": 105, "width": 46, "height": 50}   # absolute screen coords, >= ctag.png size
+CTAG_LOCATION = {"left": 939, "top": 105, "width": 42, "height": 50}   # absolute screen coords, >= ctag.png size
 CTAG_TEMPLATE = os.path.join(TEMPLATE_FOLDER, "ctag.png")
 CTAG_ENABLED = True          # compute + log the score on every fire
 CTAG_REQUIRE = True          # block the fire if ctag isn't found (False = log only)
@@ -60,6 +60,7 @@ CTAG_POLL = FAST_POLL        # seconds between ctag grabs
 # Onset detection (HSV, OpenCV scale: H 0-179, S/V 0-255). One path, two ways to confirm it:
 #   "clothing": small solid patch of saturated royal blue appearing (own character / opponent clothing).
 #   "body":     big, detailed, blue-purple wash over a whole character (opponent / boss turning blue).
+#   "faint":    same idea for a muted / pale tint that the strict body colour range barely sees.
 # Everything is a RISE = pixels that are on now but were off LAG frames ago, after a morphological open.
 
 # clothing (narrow colour)
@@ -84,6 +85,14 @@ BODY_MIN_TEX = 9.0                                 # mean |Laplacian| inside the
 BODY_MIN_RING_SAT_DIFF = 18                        # |mean S of blob - mean S of the ring around it|: real 30-89, blue floors 3-25, others <= 11
 BODY_PURPLE_H, BODY_MIN_PURPLE_FRAC = 114, 0.30   # share of blob pixels with hue >= 114: real tints 64-76%, blue terrain tiles 0-5%
 BODY_MAX_OLD_ADJ = 0.25                            # share of the blob's border that touched already-blue pixels LAG frames ago: real 0-0.18, blue floors 0.35-0.44
+
+# faint body (muted tint, e.g. a pale-lavender armour turning dull blue on a bright floor): same gates as "body",
+# but a lower-saturation colour range, a small noise filter and smaller size minimums.
+FAINT_LO = np.array([104, 60, 65], np.uint8)
+FAINT_HI = np.array([136, 255, 230], np.uint8)
+FAINT_OPEN_K = np.ones((3, 3), np.uint8)
+FAINT_RISE_MIN = 1200
+FAINT_MIN_BLOB = 500
 
 tint_last_action = 0.0
 
@@ -361,12 +370,12 @@ def check_ctag():
     return (sc >= CTAG_THRESHOLD and df <= CTAG_MAX_COLOR_DIFF), sc, df, ctag_state["crop"]
 
 # --- onset detection ---
-MINS = (ONSET_RISE_MIN, BODY_RISE_MIN)
+MINS = (ONSET_RISE_MIN, BODY_RISE_MIN, FAINT_RISE_MIN)
 DBG = tuple(m / 10 for m in MINS)
 
 def range_masks(frame):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    return cv2.inRange(hsv, ONSET_LO, ONSET_HI), cv2.inRange(hsv, BODY_LO, BODY_HI)
+    return cv2.inRange(hsv, ONSET_LO, ONSET_HI), cv2.inRange(hsv, BODY_LO, BODY_HI), cv2.inRange(hsv, FAINT_LO, FAINT_HI)
 
 def new_pixels(now, old, kernel, rise_min):
     new = cv2.subtract(now, old)                        # == now & ~old for 0/255 masks
@@ -376,7 +385,8 @@ def new_pixels(now, old, kernel, rise_min):
 
 def flash_scores(now_m, old_m):
     return (new_pixels(now_m[0], old_m[0], ONSET_OPEN_K, ONSET_RISE_MIN),
-            new_pixels(now_m[1], old_m[1], BODY_OPEN_K, BODY_RISE_MIN))
+            new_pixels(now_m[1], old_m[1], BODY_OPEN_K, BODY_RISE_MIN),
+            new_pixels(now_m[2], old_m[2], FAINT_OPEN_K, FAINT_RISE_MIN))
 
 def is_flash(scores): return any(s >= t for s, t in zip(scores, MINS))
 def is_quiet(scores): return all(s < t / 4 for s, t in zip(scores, MINS))
@@ -428,9 +438,18 @@ def old_adjacency(old_mask, mask):
     band = (cv2.dilate(m, np.ones((9, 9), np.uint8)) > 0) & ~(m > 0)
     return float((old_mask[band] > 0).mean()) if band.any() else 0.0
 
+def _body_ok(now, old, kernel, min_blob, frame):
+    """Shared gates for the body and faint variants."""
+    b = new_blob(now, old, kernel)
+    return bool(b and b["area"] >= min_blob and b["solid"] <= BODY_MAX_SOLID
+                and purple_frac(frame, b["mask"]) >= BODY_MIN_PURPLE_FRAC
+                and old_adjacency(old, b["mask"]) <= BODY_MAX_OLD_ADJ
+                and ring_sat_diff(frame, b["mask"]) >= BODY_MIN_RING_SAT_DIFF
+                and blob_texture(frame, b["mask"]) >= BODY_MIN_TEX)
+
 def flash_confirmed(now_m, old_m, scores, frame):
-    """-> 'clothing', 'body' or None."""
-    r_on, r_body = scores
+    """-> 'clothing', 'body', 'faint' or None."""
+    r_on, r_body, r_faint = scores
     if r_on >= ONSET_RISE_MIN:
         b = new_blob(now_m[0], old_m[0], ONSET_OPEN_K)
         if (b and ONSET_MIN_BLOB <= b["area"] <= ONSET_MAX_AREA
@@ -440,14 +459,10 @@ def flash_confirmed(now_m, old_m, scores, frame):
             fill_min = ONSET_MIN_FILL_STRONG if sat >= ONSET_STRONG_SAT else ONSET_MIN_FILL
             if b["fill"] >= fill_min and sat >= ONSET_MIN_SAT and px[:, 2].mean() <= ONSET_MAX_VAL:
                 return "clothing"
-    if r_body >= BODY_RISE_MIN:
-        b = new_blob(now_m[1], old_m[1], BODY_OPEN_K)
-        if (b and b["area"] >= BODY_MIN_BLOB and b["solid"] <= BODY_MAX_SOLID
-                and purple_frac(frame, b["mask"]) >= BODY_MIN_PURPLE_FRAC
-                and old_adjacency(old_m[1], b["mask"]) <= BODY_MAX_OLD_ADJ
-                and ring_sat_diff(frame, b["mask"]) >= BODY_MIN_RING_SAT_DIFF
-                and blob_texture(frame, b["mask"]) >= BODY_MIN_TEX):
-            return "body"
+    if r_body >= BODY_RISE_MIN and _body_ok(now_m[1], old_m[1], BODY_OPEN_K, BODY_MIN_BLOB, frame):
+        return "body"
+    if r_faint >= FAINT_RISE_MIN and _body_ok(now_m[2], old_m[2], FAINT_OPEN_K, FAINT_MIN_BLOB, frame):
+        return "faint"
     return None
 
 def _new_fire_dir(name):
@@ -465,7 +480,7 @@ def save_fire(variant, before, now, before_m, now_m, times, scores, lat, block=N
     try:
         os.makedirs(TINT_DEBUG_FOLDER, exist_ok=True)
         d = _new_fire_dir("onset" + (f"_{block}" if block else ""))
-        i, k = (0, ONSET_OPEN_K) if variant == "clothing" else (1, BODY_OPEN_K)
+        i, k = {"clothing": (0, ONSET_OPEN_K), "body": (1, BODY_OPEN_K), "faint": (2, FAINT_OPEN_K)}[variant]
         mask = cv2.morphologyEx(cv2.subtract(now_m[i], before_m[i]), cv2.MORPH_OPEN, k)
         cv2.imwrite(os.path.join(d, "before.png"), before)
         cv2.imwrite(os.path.join(d, "now.png"), now)
@@ -482,7 +497,7 @@ def save_fire(variant, before, now, before_m, now_m, times, scores, lat, block=N
                 fh.write(f"blocked: {block}\n")
             if ctag is not None:
                 fh.write(f"ctag score: {ctag[0]:.3f} (min {CTAG_THRESHOLD}), color diff: {ctag[2]:.1f} (max {CTAG_MAX_COLOR_DIFF}), require={CTAG_REQUIRE}\n")
-            fh.write(f"scores: clothing_rise={scores[0]} body_rise={scores[1]}\n")
+            fh.write(f"scores: clothing_rise={scores[0]} body_rise={scores[1]} faint_rise={scores[2]}\n")
             fh.write(f"before -> now: {(times[-1] - times[0]) * 1000:.1f} ms ({LAG} frames)\n")
             for n, t in enumerate(times):
                 fh.write(f"frame {n - len(times) + 1:+d}: {(t - times[-1]) * 1000:8.1f} ms\n")
@@ -502,11 +517,11 @@ def save_miss(snapshot):
         d = _new_fire_dir("miss")
         last_t = snapshot[-1][1]
         with open(os.path.join(d, "times.txt"), "w") as fh:
-            fh.write("frame      ms_before_last  clothing_rise  body_rise   (rise = new pixels vs LAG frames earlier)\n")
+            fh.write("frame      ms_before_last  clothing_rise  body_rise  faint_rise   (rise = new pixels vs LAG frames earlier)\n")
             for n, (f, t, sc) in enumerate(snapshot):
                 cv2.imwrite(os.path.join(d, f"f{n:03d}.png"), f)
-                c, b = sc if sc else (-1, -1)
-                fh.write(f"f{n:03d}   {(t - last_t) * 1000:12.1f}   {c:11d}   {b:9d}\n")
+                c, b, fa = sc if sc else (-1, -1, -1)
+                fh.write(f"f{n:03d}   {(t - last_t) * 1000:12.1f}   {c:11d}   {b:9d}   {fa:9d}\n")
         print(f"[tint] miss capture saved: {d} ({len(snapshot)} frames)")
     except Exception:
         traceback.print_exc()
@@ -551,10 +566,10 @@ def run_tint_detector_loop():
             if miss_requested:
                 miss_requested = False
                 threading.Thread(target=save_miss, args=(list(big_hist),), daemon=True).start()
-            tag = "clothing={} body={}".format(*scores)
+            tag = "clothing={} body={} faint={}".format(*scores)
 
             if TINT_DEBUG and any(s > t for s, t in zip(scores, DBG)):
-                print("[tint] clothing={:5d} body={:5d} armed={}".format(*scores, armed))
+                print("[tint] clothing={:5d} body={:5d} faint={:5d} armed={}".format(*scores, armed))
 
             if armed:
                 variant = flash_confirmed(now_m, old_m, scores, frame) if is_flash(scores) else None
