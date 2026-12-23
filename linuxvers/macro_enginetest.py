@@ -30,7 +30,7 @@ miss_requested = False
 templates = []
 
 ### --- TINT DETECTOR CONFIG ---
-TINT_SCAN_REGION = {"left": 820, "top": 350, "width": 250, "height": 220}
+TINT_SCAN_REGION = {"left": 830, "top": 350, "width": 250, "height": 250}
 
 LAG = 3              # compare against the mask N frames ago
 CONFIRM = 1          # consecutive frames over a threshold (use 2 if misfires return)
@@ -48,11 +48,11 @@ MISS_KEY = ecodes.KEY_F9     # press when it SHOULD have fired and didn't: saves
 MISS_BUFFER_FRAMES = 150     # frames kept for that capture (~1.5 s at ~100 fps, ~28 MB of RAM)
 
 # ctag: template match of ctag.png in a fixed screen region (background thread, same system as the letter macro)
-CTAG_LOCATION = {"left": 939, "top": 105, "width": 42, "height": 50}   # absolute screen coords, >= ctag.png size
+CTAG_LOCATION = {"left": 938, "top": 106, "width": 45, "height": 49}   # absolute screen coords, >= ctag.png size
 CTAG_TEMPLATE = os.path.join(TEMPLATE_FOLDER, "ctag.png")
 CTAG_ENABLED = True          # compute + log the score on every fire
 CTAG_REQUIRE = True          # block the fire if ctag isn't found (False = log only)
-CTAG_THRESHOLD = 0.75        # min shape score (placeholder, tune from datasets)
+CTAG_THRESHOLD = 0.70        # min shape score (placeholder, tune from datasets)
 CTAG_MAX_COLOR_DIFF = 35     # max mean colour difference (real tag ~18, teal skull ~59)
 CTAG_MAX_AGE = 1.0           # a ctag result older than this counts as "not seen"
 CTAG_POLL = FAST_POLL        # seconds between ctag grabs
@@ -85,6 +85,14 @@ BODY_MIN_TEX = 9.0                                 # mean |Laplacian| inside the
 BODY_MIN_RING_SAT_DIFF = 18                        # |mean S of blob - mean S of the ring around it|: real 30-89, blue floors 3-25, others <= 11
 BODY_PURPLE_H, BODY_MIN_PURPLE_FRAC = 114, 0.30   # share of blob pixels with hue >= 114: real tints 64-76%, blue terrain tiles 0-5%
 BODY_MAX_OLD_ADJ = 0.25                            # share of the blob's border that touched already-blue pixels LAG frames ago: real 0-0.18, blue floors 0.35-0.44
+
+# target circle (body + faint): nearby new-pixel pieces are merged into clusters, the biggest cluster is wrapped in
+# a circle, and it must look like ONE character: small enough and solid enough (not a scatter of particles)
+TARGET_MERGE = 15            # px: pieces closer than this count as the same cluster
+TARGET_MAX_RADIUS = 90       # circle radius: real targets 14-85, big terrain / effect clusters 92-111
+TARGET_MIN_DENSITY = 0.25    # new px / circle area: real 0.29-0.44, particle clouds 0.12-0.16
+TARGET_MAX_SPREAD = 105      # radius of ONE circle around ALL new pieces (>= TARGET_MIN_PIECE px): real 41-101, spread-out misfires 110-159
+TARGET_MIN_PIECE = 40        # px: smaller specks don't count towards the spread circle
 
 # faint body (muted tint, e.g. a pale-lavender armour turning dull blue on a bright floor): same gates as "body",
 # but a lower-saturation colour range, a small noise filter and smaller size minimums.
@@ -438,11 +446,36 @@ def old_adjacency(old_mask, mask):
     band = (cv2.dilate(m, np.ones((9, 9), np.uint8)) > 0) & ~(m > 0)
     return float((old_mask[band] > 0).mean()) if band.any() else 0.0
 
+def target_circle(now, old, kernel):
+    """Merge nearby new-pixel pieces into clusters and wrap the biggest one in a circle.
+    -> dict(r, dens, px, cx, cy) or None. dens = new pixels / circle area (low = scattered particles)."""
+    new = cv2.morphologyEx(cv2.subtract(now, old), cv2.MORPH_OPEN, kernel)
+    if not cv2.countNonZero(new):
+        return None
+    n, lab, st, _ = cv2.connectedComponentsWithStats(
+        cv2.dilate(new, np.ones((TARGET_MERGE, TARGET_MERGE), np.uint8)), connectivity=8)
+    counts = [int(((lab == j) & (new > 0)).sum()) for j in range(1, n)]
+    j = 1 + int(np.argmax(counts))
+    ys, xs = np.nonzero((lab == j) & (new > 0))
+    (cx, cy), r = cv2.minEnclosingCircle(np.column_stack([xs, ys]).astype(np.float32))
+    # ONE circle around every piece of new pixels (ignoring tiny specks): how spread out is it overall?
+    n2, lab2, st2, _ = cv2.connectedComponentsWithStats(new, connectivity=8)
+    keep = [k for k in range(1, n2) if st2[k, cv2.CC_STAT_AREA] >= TARGET_MIN_PIECE] or [1 + int(np.argmax(st2[1:, cv2.CC_STAT_AREA]))]
+    ays, axs = np.nonzero(np.isin(lab2, keep))
+    (acx, acy), ar = cv2.minEnclosingCircle(np.column_stack([axs, ays]).astype(np.float32))
+    return dict(r=float(r), dens=len(xs) / max(np.pi * r * r, 1.0), px=len(xs), cx=int(cx), cy=int(cy),
+                spread=float(ar), acx=int(acx), acy=int(acy))
+
 def _body_ok(now, old, kernel, min_blob, frame):
     """Shared gates for the body and faint variants."""
     b = new_blob(now, old, kernel)
-    return bool(b and b["area"] >= min_blob and b["solid"] <= BODY_MAX_SOLID
-                and purple_frac(frame, b["mask"]) >= BODY_MIN_PURPLE_FRAC
+    if not (b and b["area"] >= min_blob and b["solid"] <= BODY_MAX_SOLID):
+        return False
+    c = target_circle(now, old, kernel)
+    if not (c and c["r"] <= TARGET_MAX_RADIUS and c["dens"] >= TARGET_MIN_DENSITY
+            and c["spread"] <= TARGET_MAX_SPREAD):
+        return False
+    return bool(purple_frac(frame, b["mask"]) >= BODY_MIN_PURPLE_FRAC
                 and old_adjacency(old, b["mask"]) <= BODY_MAX_OLD_ADJ
                 and ring_sat_diff(frame, b["mask"]) >= BODY_MIN_RING_SAT_DIFF
                 and blob_texture(frame, b["mask"]) >= BODY_MIN_TEX)
@@ -485,6 +518,14 @@ def save_fire(variant, before, now, before_m, now_m, times, scores, lat, block=N
         cv2.imwrite(os.path.join(d, "before.png"), before)
         cv2.imwrite(os.path.join(d, "now.png"), now)
         cv2.imwrite(os.path.join(d, "mask.png"), mask)
+        c = target_circle(now_m[i], before_m[i], k)             # the circle the gates measured, drawn on now.png
+        if c:
+            ov = now.copy()
+            cv2.circle(ov, (c["acx"], c["acy"]), int(c["spread"]), (0, 255, 255), 1)     # yellow: around ALL new pieces
+            cv2.circle(ov, (c["cx"], c["cy"]), int(c["r"]), (0, 255, 0), 1)             # green: the biggest cluster
+            cv2.putText(ov, f"spread={c['spread']:.0f} (max {TARGET_MAX_SPREAD})  cluster r={c['r']:.0f} dens={c['dens']:.2f}",
+                        (4, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 0), 1)
+            cv2.imwrite(os.path.join(d, "circle.png"), ov)
         if ctag is not None and ctag[1] is not None:
             cv2.imwrite(os.path.join(d, "ctag.png"), ctag[1])
         if history:                                     # older frames, oldest -> newest (last one == now.png)

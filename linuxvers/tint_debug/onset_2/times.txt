@@ -1,0 +1,23 @@
+path: onset (faint)
+ctag score: 0.925 (min 0.7), color diff: 14.8 (max 35), require=True
+scores: clothing_rise=0 body_rise=495 faint_rise=1359
+before -> now: 30.0 ms (3 frames)
+frame -3:    -30.0 ms
+frame -2:    -20.3 ms
+frame -1:     -9.6 ms
+frame +0:      0.0 ms
+script latency, frame received -> key press starts: 10.3 ms
+
+history/ frames (oldest -> newest), ms relative to now:
+f00:   -118.5 ms
+f01:   -110.0 ms
+f02:   -100.4 ms
+f03:    -89.7 ms
+f04:    -80.1 ms
+f05:    -70.4 ms
+f06:    -50.3 ms
+f07:    -40.6 ms
+f08:    -30.0 ms
+f09:    -20.3 ms
+f10:     -9.6 ms
+f11:      0.0 ms
