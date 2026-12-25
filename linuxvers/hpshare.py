@@ -1,22 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Windows HP bar reader + MQTT sharing + draggable HP overlay.
-
-Deps: pip install opencv-python paho-mqtt pillow
-
-Calibrate once (100% HP, hp_template.png next to this file):
-    python thisfile.py --calibrate-match --name Alice
-
-Run normally:
-    python thisfile.py
-    python thisfile.py --no-overlay
-    python thisfile.py --fake Bob
-
-Overlay controls:
-    Left-drag       move (position saved to hp_config.json)
-    Right-click     toggle click-through
-    Hidden when Roblox is not the active window
-"""
 
 import os
 import sys
@@ -44,8 +27,6 @@ except ImportError:
     print("ERROR: Pillow not installed. Run: pip install pillow")
     sys.exit(1)
 
-
-# DPI awareness for correct screen coordinates
 if sys.platform == "win32":
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -55,8 +36,7 @@ if sys.platform == "win32":
         except Exception:
             pass
 
-
-### --- CONFIG ---
+# config
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 HP_BAR_LOCATION = {"top": 400, "left": 500, "width": 470, "height": 26}
@@ -65,10 +45,8 @@ HP_TEMPLATE_PATH = os.path.join(SCRIPT_DIR, "hp_template.png")
 HP_CALIBRATE_DELAY = 10.0
 HP_MATCH_THRESHOLD = 0.70
 HP_MATCH_SCALES = np.arange(0.50, 2.05, 0.05)
-
 HP_POLL_INTERVAL = 2.0
 HP_VERBOSE = True
-
 SHARE_ENABLED = True
 SHARE_TOPIC_PREFIX = "hp-sharing/Kx6mZ9rw20yG"
 PLAYER_NAME = "MATEW"
@@ -76,10 +54,8 @@ MQTT_BROKER = "broker.hivemq.com"
 MQTT_PORT = 1883
 SHARE_MIN_DELTA = 0.5
 SHARE_HEARTBEAT = 2.0
-
 OVERLAY_ENABLED = True
 OVERLAY_HIDE_WHEN_UNFOCUSED = True
-
 OVERLAY_BAR_WIDTH = 230
 OVERLAY_BAR_HEIGHT = 14
 OVERLAY_SEGMENT_GAP = 2
@@ -94,14 +70,11 @@ OVERLAY_BAR_ALPHA = 0.75
 OVERLAY_BAR_RADIUS = 0
 OVERLAY_PCT_GAP = 8
 OVERLAY_PCT_WIDTH = 50
-
 OVERLAY_COLOR_HIGH = (240, 240, 240)
 OVERLAY_COLOR_MID  = (245, 220, 66)
 OVERLAY_COLOR_LOW  = (230,  46,  46)
 OVERLAY_MID_THRESHOLD = 50
 OVERLAY_LOW_THRESHOLD = 30
-
-# Fixed window size — content drawn top-left, rest fully transparent
 OVERLAY_WINDOW_W = 400
 OVERLAY_WINDOW_H = 600
 
@@ -109,7 +82,6 @@ game_is_focused = False
 overlay_players = {}
 overlay_lock = threading.Lock()
 overlay_app = None
-
 
 ### --- WIN32 ---
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -179,7 +151,6 @@ gdi32.CreateDIBSection.argtypes = [
 ]
 gdi32.CreateDIBSection.restype = wintypes.HBITMAP
 
-
 ### --- CONFIG I/O ---
 def _default_config():
     return {
@@ -189,7 +160,6 @@ def _default_config():
         "height": HP_BAR_LOCATION["height"],
         "player": PLAYER_NAME,
     }
-
 
 def load_hp_config():
     cfg = _default_config()
@@ -212,7 +182,6 @@ def load_hp_config():
         pass
     return cfg
 
-
 def save_hp_config(cfg):
     try:
         with open(HP_CONFIG_PATH, "w") as f:
@@ -220,11 +189,9 @@ def save_hp_config(cfg):
     except Exception:
         pass
 
-
 def load_hp_location():
     cfg = load_hp_config()
     return {k: cfg[k] for k in ("top", "left", "width", "height")}
-
 
 def save_hp_location(loc, player_name=None):
     cfg = load_hp_config()
@@ -237,15 +204,13 @@ def save_hp_location(loc, player_name=None):
     save_hp_config(cfg)
     return cfg
 
-
-### --- SCREEN CAPTURE ---
+# SCREEN CAPTURE
 class Pixels:
     __slots__ = ("width", "height", "rgb")
     def __init__(self, width, height, rgb):
         self.width = width
         self.height = height
         self.rgb = rgb
-
 
 def capture_bgra(x, y, w, h):
     screen_dc = user32.GetDC(None)
@@ -290,7 +255,6 @@ def capture_bgra(x, y, w, h):
             gdi32.DeleteDC(mem_dc)
         user32.ReleaseDC(None, screen_dc)
 
-
 def capture_region_rgb(x, y, w, h):
     res = capture_bgra(x, y, w, h)
     if res is None:
@@ -301,7 +265,6 @@ def capture_region_rgb(x, y, w, h):
     rgb[1::3] = bgra[1::4]
     rgb[2::3] = bgra[0::4]
     return Pixels(w, h, bytes(rgb))
-
 
 def capture_full_screen_bgr():
     vx = user32.GetSystemMetrics(76)
@@ -316,8 +279,7 @@ def capture_full_screen_bgr():
     bgr = arr[:, :, :3].copy()
     return (vx, vy, bgr)
 
-
-### --- FOCUS ---
+#FOCUS
 def is_roblox_focused():
     try:
         hwnd = user32.GetForegroundWindow()
@@ -335,7 +297,6 @@ def is_roblox_focused():
     except Exception:
         return False
 
-
 def focus_monitor_loop():
     global game_is_focused
     while True:
@@ -345,8 +306,7 @@ def focus_monitor_loop():
             game_is_focused = False
         time.sleep(1.0)
 
-
-### --- HP ANALYZER (identical port from C#) ---
+#HP ANALYZER
 def is_orange(r, g, b):
     minimum = min(g, b)
     delta = r - minimum
@@ -355,18 +315,14 @@ def is_orange(r, g, b):
     hue = 60.0 * (g - b) / delta
     return 10.0 <= hue <= 50.0
 
-
 def is_blue(r, g, b):
     return b >= 35 and b >= r + 12 and b >= g + 5
-
 
 def is_temporary(r, g, b):
     return min(r, g, b) >= 115 and (max(r, g, b) - min(r, g, b)) <= 40
 
-
 def is_wither(r, g, b):
     return 35 <= b <= 145 and r <= 100 and b >= r + 12 and b >= g + 5
-
 
 def live_fill(width, height, rgb):
     required = max(3, height // 5)
@@ -394,7 +350,6 @@ def live_fill(width, height, rgb):
         return predicate
     return is_orange
 
-
 def supported_rows(counts):
     active = [y for y, c in enumerate(counts) if c >= 3]
     if not active:
@@ -414,7 +369,6 @@ def supported_rows(counts):
                              and count > best_count)))):
             best, best_distance, best_count = group, distance, count
     return best
-
 
 def add_temporary_evidence(width, height, rgb, counts, live):
     max_gap = max(2, min(12, width // 100))
@@ -447,14 +401,11 @@ def add_temporary_evidence(width, height, rgb, counts, live):
         if pale >= 3:
             counts[y] += pale
 
-
 HP_UNKNOWN = {"percent": None, "status": "Health bar hidden or not detected."}
-
 
 def _fmt_pct(percent):
     text = f"{percent:.1f}"
     return text[:-2] if text.endswith(".0") else text
-
 
 def hp_analyze(pixels):
     width, height, rgb = pixels.width, pixels.height, pixels.rgb
@@ -582,7 +533,6 @@ def hp_analyze(pixels):
         "temporary": round(temporary_width * 100.0 / width, 1),
     }
 
-
 def hp_find_interior(pixels):
     width, height, rgb = pixels.width, pixels.height, pixels.rgb
     if not (30 <= width <= 4096 and 4 <= height <= 300
@@ -639,7 +589,6 @@ def hp_find_interior(pixels):
         return (left, top, new_width, new_height)
     return None
 
-
 def hp_bbox_interior(pixels):
     width, height, rgb = pixels.width, pixels.height, pixels.rgb
     live = live_fill(width, height, rgb)
@@ -672,7 +621,6 @@ def hp_bbox_interior(pixels):
         return (left, top, w, h)
     return None
 
-
 def hp_format_sample(sample, verbose=False, sender=None):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     prefix = f"[{sender}] " if sender else ""
@@ -689,8 +637,7 @@ def hp_format_sample(sample, verbose=False, sender=None):
                     f"({', '.join(extras)})")
     return f"{stamp}  {prefix}Health {_fmt_pct(sample['percent'])}%"
 
-
-### --- CALIBRATION ---
+#CALIBRATION
 def match_template_multiscale(screen_bgr, template_bgr, scales=None):
     if scales is None:
         scales = HP_MATCH_SCALES
@@ -716,7 +663,6 @@ def match_template_multiscale(screen_bgr, template_bgr, scales=None):
                     "x": int(max_loc[0]), "y": int(max_loc[1]),
                     "w": int(tw), "h": int(th)}
     return best
-
 
 def calibrate_from_template(template_path=None, delay=None, player_name=None):
     tpath = template_path or HP_TEMPLATE_PATH
@@ -788,8 +734,7 @@ def calibrate_from_template(template_path=None, delay=None, player_name=None):
     print(f"[calibrate] saved {HP_CONFIG_PATH}: {cfg}")
     return 0
 
-
-### --- MQTT ---
+#MQTT
 class ChangeGate:
     def __init__(self, min_delta=SHARE_MIN_DELTA, heartbeat=SHARE_HEARTBEAT):
         self.min_delta = min_delta
@@ -819,7 +764,6 @@ class ChangeGate:
         self.last_pct = sample.get("percent")
         self.last_status = sample.get("status", "")
         self.last_ts = time.time()
-
 
 class HPSharer:
     def __init__(self, topic_prefix, player_name,
@@ -909,7 +853,6 @@ class HPSharer:
         except Exception:
             pass
 
-
 def run_fake_publisher(name, group, broker=MQTT_BROKER, port=MQTT_PORT):
     try:
         import paho.mqtt.client as mqtt
@@ -955,8 +898,7 @@ def run_fake_publisher(name, group, broker=MQTT_BROKER, port=MQTT_PORT):
             pass
     return 0
 
-
-### --- OVERLAY ---
+#OVERLAY
 def _overlay_pct_text(pct):
     if pct is None:
         return "—"
@@ -964,7 +906,6 @@ def _overlay_pct_text(pct):
     if s.endswith(".0"):
         s = s[:-2]
     return s + "%"
-
 
 def overlay_update_player(name, data):
     if not name:
@@ -978,7 +919,6 @@ def overlay_update_player(name, data):
     if overlay_app is not None:
         overlay_app.schedule_redraw()
 
-
 def overlay_prune_stale():
     now = time.time()
     removed = False
@@ -990,7 +930,6 @@ def overlay_prune_stale():
             removed = True
     if removed and overlay_app is not None:
         overlay_app.schedule_redraw()
-
 
 class HPOverlay:
     def __init__(self):
@@ -1257,8 +1196,7 @@ class HPOverlay:
     def run(self):
         self.root.mainloop()
 
-
-### --- HP MONITOR LOOP ---
+#HP MONITOR LOOP
 def run_health_monitor_loop(sharer=None, gate=None):
     loc = load_hp_location()
     print(f"[hp] monitor: ({loc['left']},{loc['top']}) "
@@ -1302,15 +1240,13 @@ def run_health_monitor_loop(sharer=None, gate=None):
             next_time = now + HP_POLL_INTERVAL
         time.sleep(max(0.0, next_time - now))
 
-
-### --- MAIN ---
+#MAIN
 def _get_flag(args, name, default=None):
     if name in args:
         i = args.index(name)
         if i + 1 < len(args):
             return args[i + 1]
     return default
-
 
 if __name__ == "__main__":
     args = sys.argv[1:]

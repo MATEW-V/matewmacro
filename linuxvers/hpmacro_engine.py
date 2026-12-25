@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Sober macros + HP bar reader + MQTT sharing + left-side HP overlay.
-
-Overlay requirements (Arch):
-    sudo pacman -S gtk-layer-shell gtk3 python-gobject python-cairo
-
-Calibrate by template matching the 100% HP bar AND set your player name:
-    python3 thisfile.py --calibrate-match --name Alice
-
-Run normally (reader + overlay + MQTT):
-    python3 thisfile.py
-    python3 thisfile.py --no-overlay       # disable the overlay window
-
-Test the overlay with fake publishers (in other terminals):
-    python3 thisfile.py --fake Bob
-    python3 thisfile.py --fake Carol
-"""
 
 import os
 import sys
@@ -63,40 +47,31 @@ SHARE_HEARTBEAT = 2.0
 
 # --- OVERLAY CONFIG ---
 OVERLAY_ENABLED = True
-OVERLAY_HIDE_WHEN_UNFOCUSED = True   # hide when Sober isn't the active window
-
+OVERLAY_HIDE_WHEN_UNFOCUSED = True
 OVERLAY_BAR_WIDTH = 230
 OVERLAY_BAR_HEIGHT = 14
 OVERLAY_SEGMENT_GAP = 2
 OVERLAY_NAME_HEIGHT = 16
 OVERLAY_NAME_GAP = 4
 OVERLAY_ROW_GAP = 8
-OVERLAY_PADDING = 10            # was 12 — tighter panel
+OVERLAY_PADDING = 10  
 OVERLAY_MARGIN_LEFT = 16
 OVERLAY_STALE_SEC = 15.0
-
-# Panel
-OVERLAY_PANEL_ALPHA = 0.45      # lower = more see-through black panel
-OVERLAY_PANEL_RADIUS = 8        # rounded panel corners (px)
-
-# Bars
-OVERLAY_BAR_ALPHA = 0.75        # opacity of the hp bar segments (grey + white)
-OVERLAY_BAR_RADIUS = 0          # rounded segment corners (px)
-
-# Percent text
+OVERLAY_PANEL_ALPHA = 0.45
+OVERLAY_PANEL_RADIUS = 8   
+OVERLAY_BAR_ALPHA = 0.75 
+OVERLAY_BAR_RADIUS = 0    
 OVERLAY_PCT_GAP = 8
 OVERLAY_PCT_WIDTH = 50
-
-# Fill colours (RGB 0-255) and thresholds
-OVERLAY_COLOR_HIGH = (240, 240, 240)    # > 65%   (off-white)
-OVERLAY_COLOR_MID  = (245, 220, 66)    # 50%  (orange)
-OVERLAY_COLOR_LOW  = (230,  46,  46)    # <= 33%  (red)
+OVERLAY_COLOR_HIGH = (240, 240, 240)
+OVERLAY_COLOR_MID  = (245, 220, 66)
+OVERLAY_COLOR_LOW  = (230,  46,  46)
 OVERLAY_MID_THRESHOLD = 50
 OVERLAY_LOW_THRESHOLD = 30
 
 DETECTION_THRESHOLD = 0.85
 MIN_BRIGHTNESS = 10
-FAST_POLL = 0.05
+FAST_POLL = 0.25
 KEY_DELAY = 0.10
 
 is_typing = False
@@ -113,7 +88,6 @@ def notify(title, msg):
     except Exception:
         pass
 
-
 def cal_log(msg):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     line = f"{stamp} {msg}"
@@ -124,7 +98,6 @@ def cal_log(msg):
     except Exception:
         pass
 
-
 def _default_config():
     return {
         "top": HP_BAR_LOCATION["top"],
@@ -133,7 +106,6 @@ def _default_config():
         "height": HP_BAR_LOCATION["height"],
         "player": PLAYER_NAME,
     }
-
 
 def load_hp_config():
     cfg = _default_config()
@@ -154,16 +126,13 @@ def load_hp_config():
         pass
     return cfg
 
-
 def save_hp_config(cfg):
     with open(HP_CONFIG_PATH, "w") as f:
         json.dump(cfg, f, indent=2)
 
-
 def load_hp_location():
     cfg = load_hp_config()
     return {k: cfg[k] for k in ("top", "left", "width", "height")}
-
 
 def save_hp_location(loc, player_name=None):
     cfg = load_hp_config()
@@ -175,7 +144,6 @@ def save_hp_location(loc, player_name=None):
         cfg["player"] = str(player_name).strip()
     save_hp_config(cfg)
     return cfg
-
 
 ### --- DYNAMIC HARDWARE LOCATOR ---
 def find_hardware_keyboard():
@@ -197,8 +165,7 @@ def check_game_focus_loop():
         try:
             result = subprocess.run(
                 ['hyprctl', 'activewindow', '-j'],
-                capture_output=True, text=True, check=True
-            )
+                capture_output=True, text=True, check=True)
             data = json.loads(result.stdout)
             current_class = data.get('class', '').lower()
             game_is_focused = (TARGET_GAME_CLASS.lower() in current_class) or ("sober" in current_class)
@@ -243,7 +210,6 @@ def load_templates():
         if img is not None:
             templates.append((letter, img))
 
-
 def detect_in_region(img):
     try:
         if len(img.shape) == 2:
@@ -269,7 +235,6 @@ def detect_in_region(img):
     except Exception:
         return None
 
-
 def run_letter_macro_loop():
     global game_is_focused
     geom_str = f"{SLOT1_LOCATION['left']},{SLOT1_LOCATION['top']} {SLOT1_LOCATION['width']}x{SLOT1_LOCATION['height']}"
@@ -293,17 +258,13 @@ def run_letter_macro_loop():
                 pass
         time.sleep(FAST_POLL)
 
-### ====================================================================
-### HP BAR READER (interior mode; ported from HealthBarAnalyzer.cs)
-### ====================================================================
-
+#hp reader 
 class Pixels:
     __slots__ = ("width", "height", "rgb")
     def __init__(self, width, height, rgb):
         self.width = width
         self.height = height
         self.rgb = rgb
-
 
 def is_orange(r, g, b):
     minimum = min(g, b)
@@ -313,18 +274,14 @@ def is_orange(r, g, b):
     hue = 60.0 * (g - b) / delta
     return 10.0 <= hue <= 50.0
 
-
 def is_blue(r, g, b):
     return b >= 35 and b >= r + 12 and b >= g + 5
-
 
 def is_temporary(r, g, b):
     return min(r, g, b) >= 115 and (max(r, g, b) - min(r, g, b)) <= 40
 
-
 def is_wither(r, g, b):
     return 35 <= b <= 145 and r <= 100 and b >= r + 12 and b >= g + 5
-
 
 def live_fill(width, height, rgb):
     required = max(3, height // 5)
@@ -353,7 +310,6 @@ def live_fill(width, height, rgb):
         return predicate
     return is_orange
 
-
 def supported_rows(counts):
     active = [y for y, c in enumerate(counts) if c >= 3]
     if not active:
@@ -373,7 +329,6 @@ def supported_rows(counts):
                              and count > best_count)))):
             best, best_distance, best_count = group, distance, count
     return best
-
 
 def add_temporary_evidence(width, height, rgb, counts, live):
     max_gap = max(2, min(12, width // 100))
@@ -406,12 +361,10 @@ def add_temporary_evidence(width, height, rgb, counts, live):
         if pale >= 3:
             counts[y] += pale
 
-
 HP_UNKNOWN = {
     "percent": None,
     "status": "Health bar hidden or not detected.",
 }
-
 
 def hp_analyze(pixels):
     width, height, rgb = pixels.width, pixels.height, pixels.rgb
@@ -539,7 +492,6 @@ def hp_analyze(pixels):
         "temporary": round(temporary_width * 100.0 / width, 1),
     }
 
-
 def hp_find_interior(pixels):
     width, height, rgb = pixels.width, pixels.height, pixels.rgb
     if not (30 <= width <= 4096 and 4 <= height <= 300
@@ -603,7 +555,6 @@ def hp_find_interior(pixels):
         return (left, top, new_width, new_height)
     return None
 
-
 def hp_bbox_interior(pixels):
     width, height, rgb = pixels.width, pixels.height, pixels.rgb
     live = live_fill(width, height, rgb)
@@ -636,11 +587,9 @@ def hp_bbox_interior(pixels):
         return (left, top, w, h)
     return None
 
-
 def _fmt_pct(percent):
     text = f"{percent:.1f}"
     return text[:-2] if text.endswith(".0") else text
-
 
 def hp_format_sample(sample, verbose=False, sender=None):
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -658,7 +607,6 @@ def hp_format_sample(sample, verbose=False, sender=None):
                     f"({', '.join(extras)})")
     return f"{stamp}  {prefix}Health {_fmt_pct(sample['percent'])}%"
 
-
 def hp_capture_region(x, y, w, h):
     geom = f"{x},{y} {w}x{h}"
     result = subprocess.run(['grim', '-g', geom, '-'], capture_output=True)
@@ -671,11 +619,7 @@ def hp_capture_region(x, y, w, h):
     rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).tobytes()
     return Pixels(img.shape[1], img.shape[0], rgb)
 
-
-### ====================================================================
-### TEMPLATE-MATCH CALIBRATION (OpenCV, multi-scale)
-### ====================================================================
-
+#calibration
 def capture_full_screen_bgr():
     result = subprocess.run(["grim", "-"], capture_output=True)
     if result.returncode != 0:
@@ -685,7 +629,6 @@ def capture_full_screen_bgr():
     if img is None:
         raise RuntimeError("failed to decode grim screenshot")
     return img
-
 
 def match_template_multiscale(screen_bgr, template_bgr, scales=None):
     if scales is None:
@@ -715,7 +658,6 @@ def match_template_multiscale(screen_bgr, template_bgr, scales=None):
                     "x": int(max_loc[0]), "y": int(max_loc[1]),
                     "w": int(tw), "h": int(th)}
     return best
-
 
 def calibrate_from_template(template_path=None, delay=None, player_name=None):
     tpath = template_path or HP_TEMPLATE_PATH
@@ -817,13 +759,11 @@ def calibrate_from_template(template_path=None, delay=None, player_name=None):
            f"name={cfg.get('player')} score {match['score']:.2f}")
     return 0
 
-
 def parse_geom(text):
     pos, size = text.strip().split()
     x, y = map(int, pos.split(','))
     w, h = map(int, size.split('x'))
     return x, y, w, h
-
 
 def hp_calibrate(geom_text=None, player_name=None):
     if geom_text:
@@ -857,11 +797,7 @@ def hp_calibrate(geom_text=None, player_name=None):
         print(note)
     return 0
 
-
-### ====================================================================
-### MQTT SHARING
-### ====================================================================
-
+#MQTT shares
 class ChangeGate:
     def __init__(self, min_delta=SHARE_MIN_DELTA, heartbeat=SHARE_HEARTBEAT):
         self.min_delta = min_delta
@@ -891,7 +827,6 @@ class ChangeGate:
         self.last_pct = sample.get("percent")
         self.last_status = sample.get("status", "")
         self.last_ts = time.time()
-
 
 class HPSharer:
     def __init__(self, topic_prefix, player_name,
@@ -987,7 +922,6 @@ class HPSharer:
         except Exception:
             pass
 
-
 def run_fake_publisher(name, group, broker=MQTT_BROKER, port=MQTT_PORT):
     try:
         import paho.mqtt.client as mqtt
@@ -1039,11 +973,7 @@ def run_fake_publisher(name, group, broker=MQTT_BROKER, port=MQTT_PORT):
             pass
     return 0
 
-
-### ====================================================================
-### OVERLAY (GTK3 + gtk-layer-shell, Hyprland native)
-### ====================================================================
-
+#Overlay
 overlay_players = {}   # name -> {"pct", "status", "ts"}
 overlay_lock = threading.Lock()
 overlay_app = None     # HPOverlay instance once created
@@ -1087,7 +1017,6 @@ def _overlay_pct_text(pct):
     if s.endswith(".0"):
         s = s[:-2]
     return s + "%"
-
 
 class HPOverlay:
     def __init__(self):
@@ -1305,7 +1234,6 @@ def _overlay_prune_loop():
         except Exception:
             pass
 
-
 ### --- HP MONITOR LOOP ---
 def run_health_monitor_loop(sharer=None, gate=None):
     global game_is_focused
@@ -1362,7 +1290,6 @@ def _get_flag(args, name, default=None):
         if i + 1 < len(args):
             return args[i + 1]
     return default
-
 
 if __name__ == "__main__":
     args = sys.argv[1:]
