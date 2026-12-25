@@ -174,29 +174,32 @@ def check_game_focus_loop():
         time.sleep(1.0)
 
 ### --- MACRO 1: MANUAL KEY INTERCEPT ---
-def listen_to_q_key():
-    global is_typing, game_is_focused
+def listen_to_keys():
+    global is_typing, game_is_focused, hp_toggled_off
 
     dev = find_hardware_keyboard()
     if not dev:
         return
 
     for event in dev.read_loop():
-        if event.type == ecodes.EV_KEY:
-            if event.code == ecodes.KEY_Q and event.value == 1:
+        if event.type == ecodes.EV_KEY and event.value == 1:
+            if event.code == ecodes.KEY_Q:
                 if is_typing or not game_is_focused:
                     continue
-
                 is_typing = True
                 try:
-                    time.sleep(0.08)
+                    time.sleep(0.07)
                     subprocess.run(["ydotool", "click", "0xC1"], check=True)
                 except Exception:
                     pass
-
                 time.sleep(0.15)
                 is_typing = False
-
+            elif event.code == ecodes.KEY_MINUS:
+                hp_toggled_off = not hp_toggled_off
+                state = "OFF (paused)" if hp_toggled_off else "ON (active)"
+                print(f"[hp] '-' key -> HP {state}", flush=True)
+                if overlay_app is not None:
+                    overlay_app.apply_visibility()
 ### --- MACRO 2: VISUAL TEMPLATE FUNCTION ---
 def load_templates():
     global templates
@@ -977,6 +980,7 @@ def run_fake_publisher(name, group, broker=MQTT_BROKER, port=MQTT_PORT):
 overlay_players = {}   # name -> {"pct", "status", "ts"}
 overlay_lock = threading.Lock()
 overlay_app = None     # HPOverlay instance once created
+hp_toggled_off = False   # toggled by '-' key: pauses HP read + publish + overlay + prints
 
 def overlay_update_player(name, data):
     """Called from paho thread. Updates shared state and schedules redraw."""
@@ -1122,7 +1126,22 @@ class HPOverlay:
         cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
         cr.close_path()
 
+    def _apply_visibility(self):
+        want = (not OVERLAY_HIDE_WHEN_UNFOCUSED) or bool(game_is_focused)
+        want = want and (not hp_toggled_off)
+        with overlay_lock:
+            want = want and bool(overlay_players)
+        if want != self._visible:
+            self._visible = want
+            if want:
+                self.window.show_all()
+                self.area.queue_draw()
+            else:
+                self.window.hide()
+
     def _draw(self, widget, cr):
+        if hp_toggled_off:
+            return
         if OVERLAY_HIDE_WHEN_UNFOCUSED and not game_is_focused:
             return
 
@@ -1242,6 +1261,7 @@ def run_health_monitor_loop(sharer=None, gate=None):
           f"{loc['width']}x{loc['height']} every {HP_POLL_INTERVAL}s", flush=True)
 
     next_time = time.monotonic()
+    was_paused = False
     while True:
         new_loc = load_hp_location()
         if new_loc != loc:
@@ -1249,10 +1269,19 @@ def run_health_monitor_loop(sharer=None, gate=None):
             print(f"[hp] location updated: {loc}", flush=True)
 
         try:
-            if game_is_focused:
+            if hp_toggled_off:
+                if not was_paused:
+                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  "
+                          f"HP paused (press - to resume)", flush=True)
+                    was_paused = True
+                # skip capture/publish entirely
+            elif game_is_focused:
+                if was_paused:
+                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  "
+                          f"HP resumed", flush=True)
+                    was_paused = False
                 pixels = hp_capture_region(
-                    loc['left'], loc['top'], loc['width'], loc['height']
-                )
+                    loc['left'], loc['top'], loc['width'], loc['height'])
                 if pixels is not None:
                     if pixels.width != loc['width'] or pixels.height != loc['height']:
                         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  "
@@ -1270,6 +1299,8 @@ def run_health_monitor_loop(sharer=None, gate=None):
                     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  "
                           f"grim capture failed", flush=True)
             else:
+                if was_paused:
+                    was_paused = False
                 print(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  "
                       f"Waiting for game...", flush=True)
         except Exception as exc:
@@ -1281,7 +1312,6 @@ def run_health_monitor_loop(sharer=None, gate=None):
         if next_time < now:
             next_time = now + HP_POLL_INTERVAL
         time.sleep(max(0.0, next_time - now))
-
 
 ### --- ARG PARSING & MAIN ---
 def _get_flag(args, name, default=None):
@@ -1356,6 +1386,8 @@ if __name__ == "__main__":
             def on_remote(sender_id, data):
                 if overlay_app_instance is not None:
                     overlay_update_player(sender_id, data)
+                if hp_toggled_off:
+                    return
                 sample = {
                     "percent": data.get("pct"),
                     "status": data.get("status", ""),
@@ -1366,6 +1398,8 @@ if __name__ == "__main__":
                                        sender=sender_id), flush=True)
 
             sharer.set_on_remote(on_remote)
+
+            sharer.set_on_remote(on_remote)
             sharer.start()
         except Exception as e:
             print(f"[hp-share] disabled: {e}", flush=True)
@@ -1373,7 +1407,7 @@ if __name__ == "__main__":
 
     threading.Thread(target=check_game_focus_loop, daemon=True).start()
     threading.Thread(target=run_letter_macro_loop, daemon=True).start()
-    threading.Thread(target=listen_to_q_key, daemon=True).start()
+    threading.Thread(target=listen_to_keys, daemon=True).start()
     threading.Thread(target=run_health_monitor_loop,
                      args=(sharer, gate), daemon=True).start()
 
