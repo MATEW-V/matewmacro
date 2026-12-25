@@ -195,11 +195,17 @@ def listen_to_keys():
                 time.sleep(0.15)
                 is_typing = False
             elif event.code == ecodes.KEY_MINUS:
-                hp_toggled_off = not hp_toggled_off
-                state = "OFF (paused)" if hp_toggled_off else "ON (active)"
-                print(f"[hp] '-' key -> HP {state}", flush=True)
-                if overlay_app is not None:
-                    overlay_app.apply_visibility()
+                if not game_is_focused:
+                    continue
+                try:
+                    hp_toggled_off = not hp_toggled_off
+                    state = "OFF (paused)" if hp_toggled_off else "ON (active)"
+                    print(f"[hp] '-' key -> HP {state}", flush=True)
+                    if overlay_app is not None:
+                        overlay_app.apply_visibility()
+                except Exception as e:
+                    print(f"[hp] '-' toggle error: {e}", flush=True)
+                    
 ### --- MACRO 2: VISUAL TEMPLATE FUNCTION ---
 def load_templates():
     global templates
@@ -983,7 +989,6 @@ overlay_app = None     # HPOverlay instance once created
 hp_toggled_off = False   # toggled by '-' key: pauses HP read + publish + overlay + prints
 
 def overlay_update_player(name, data):
-    """Called from paho thread. Updates shared state and schedules redraw."""
     if not name:
         return
     with overlay_lock:
@@ -994,6 +999,7 @@ def overlay_update_player(name, data):
         }
     if overlay_app is not None:
         overlay_app.schedule_redraw()
+        overlay_app.apply_visibility()   # NEW — show immediately on first message
 
 
 def overlay_prune_stale():
@@ -1052,19 +1058,22 @@ class HPOverlay:
         GtkLayerShell.init_for_window(self.window)
         GtkLayerShell.set_namespace(self.window, "hp-overlay")
         GtkLayerShell.set_layer(self.window, GtkLayerShell.Layer.TOP)
+        # LEFT + TOP only — no BOTTOM anchor. Surface shrinks to content.
         GtkLayerShell.set_anchor(self.window, GtkLayerShell.Edge.LEFT, True)
         GtkLayerShell.set_anchor(self.window, GtkLayerShell.Edge.TOP, True)
-        GtkLayerShell.set_anchor(self.window, GtkLayerShell.Edge.BOTTOM, True)
         GtkLayerShell.set_margin(self.window, GtkLayerShell.Edge.LEFT,
                                  OVERLAY_MARGIN_LEFT)
         GtkLayerShell.set_keyboard_mode(self.window,
                                         GtkLayerShell.KeyboardMode.NONE)
         GtkLayerShell.set_exclusive_zone(self.window, 0)
 
+        self.panel_w = (OVERLAY_BAR_WIDTH + OVERLAY_PCT_GAP + OVERLAY_PCT_WIDTH
+                        + OVERLAY_PADDING * 2)
+        self._last_panel_h = -1
+        self._monitor_h = self._get_monitor_height()
+
         self.area = Gtk.DrawingArea()
-        panel_w = (OVERLAY_BAR_WIDTH + OVERLAY_PCT_GAP + OVERLAY_PCT_WIDTH
-                   + OVERLAY_PADDING * 2)
-        self.area.set_size_request(panel_w, -1)
+        self.area.set_size_request(self.panel_w, 1)
         self.area.connect("draw", self._on_draw)
         self.window.add(self.area)
 
@@ -1072,7 +1081,15 @@ class HPOverlay:
         self.window.show_all()
 
         self._visible = True
-        self.GLib.timeout_add(500, self._focus_poll)   # 2x/sec check
+        self.GLib.timeout_add(500, self._focus_poll)
+
+    def _get_monitor_height(self):
+        try:
+            display = self.Gdk.Display.get_default()
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+            return monitor.get_geometry().height
+        except Exception:
+            return 1080
 
     def _on_realize(self, widget):
         try:
@@ -1085,18 +1102,38 @@ class HPOverlay:
 
     def _focus_poll(self):
         try:
-            want = (not OVERLAY_HIDE_WHEN_UNFOCUSED) or bool(game_is_focused)
-            if want != self._visible:
-                self._visible = want
-                if want:
-                    self.window.show_all()
-                    self.area.queue_draw()
-                else:
-                    self.window.hide()
+            self._apply_visibility()
         except Exception:
             pass
-        return True   # keep the timer running
-    
+        return True
+
+    def apply_visibility(self):
+        """Thread-safe public wrapper — call from any thread."""
+        try:
+            self.GLib.idle_add(self._idle_visibility)
+        except Exception:
+            pass
+
+    def _idle_visibility(self):
+        try:
+            self._apply_visibility()
+        except Exception:
+            pass
+        return False
+
+    def _apply_visibility(self):
+        want = (not OVERLAY_HIDE_WHEN_UNFOCUSED) or bool(game_is_focused)
+        want = want and (not hp_toggled_off)
+        with overlay_lock:
+            want = want and bool(overlay_players)
+        if want != self._visible:
+            self._visible = want
+            if want:
+                self.window.show_all()
+                self.area.queue_draw()
+            else:
+                self.window.hide()
+
     def schedule_redraw(self):
         try:
             self.GLib.idle_add(self._do_redraw)
@@ -1116,8 +1153,8 @@ class HPOverlay:
         except Exception as e:
             print(f"[overlay] draw error: {e}", flush=True)
         return False
+
     def _rounded_rect(self, cr, x, y, w, h, r):
-        """Draw a rounded rectangle path (no fill). Clamps r to size."""
         r = min(r, w / 2.0, h / 2.0)
         cr.new_sub_path()
         cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
@@ -1125,19 +1162,6 @@ class HPOverlay:
         cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
         cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
         cr.close_path()
-
-    def _apply_visibility(self):
-        want = (not OVERLAY_HIDE_WHEN_UNFOCUSED) or bool(game_is_focused)
-        want = want and (not hp_toggled_off)
-        with overlay_lock:
-            want = want and bool(overlay_players)
-        if want != self._visible:
-            self._visible = want
-            if want:
-                self.window.show_all()
-                self.area.queue_draw()
-            else:
-                self.window.hide()
 
     def _draw(self, widget, cr):
         if hp_toggled_off:
@@ -1156,17 +1180,21 @@ class HPOverlay:
 
         row_h = OVERLAY_NAME_HEIGHT + OVERLAY_NAME_GAP + OVERLAY_BAR_HEIGHT
         content_h = num * row_h + max(0, num - 1) * OVERLAY_ROW_GAP
-        panel_w = (OVERLAY_BAR_WIDTH + OVERLAY_PCT_GAP + OVERLAY_PCT_WIDTH
-                   + OVERLAY_PADDING * 2)
+        panel_w = self.panel_w
         panel_h = content_h + OVERLAY_PADDING * 2
 
-        alloc = widget.get_allocation()
-        y_offset = max(0, (alloc.height - panel_h) // 2)
+        # Resize surface to content; centre vertically via TOP margin
+        if panel_h != self._last_panel_h:
+            self._last_panel_h = panel_h
+            self.area.set_size_request(panel_w, panel_h)
+            if self._monitor_h:
+                top_margin = max(0, (self._monitor_h - panel_h) // 2)
+                self.GtkLayerShell.set_margin(
+                    self.window, self.GtkLayerShell.Edge.TOP, top_margin)
 
-        # Panel background — rounded, lower opacity
+        # Panel background at y=0 (no y_offset — surface is content-sized)
         cr.set_source_rgba(0.08, 0.08, 0.10, OVERLAY_PANEL_ALPHA)
-        self._rounded_rect(cr, 0, y_offset, panel_w, panel_h,
-                           OVERLAY_PANEL_RADIUS)
+        self._rounded_rect(cr, 0, 0, panel_w, panel_h, OVERLAY_PANEL_RADIUS)
         cr.fill()
 
         seg_total = OVERLAY_BAR_WIDTH - 4 * OVERLAY_SEGMENT_GAP
@@ -1174,10 +1202,8 @@ class HPOverlay:
         cairo = self.cairo
 
         for idx, (name, data) in enumerate(sorted_players):
-            row_y = (y_offset + OVERLAY_PADDING
-                     + idx * (row_h + OVERLAY_ROW_GAP))
+            row_y = OVERLAY_PADDING + idx * (row_h + OVERLAY_ROW_GAP)
 
-            # Name above the bar
             cr.set_source_rgba(1, 1, 1, 1)
             cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL,
                                 cairo.FONT_WEIGHT_BOLD)
@@ -1188,7 +1214,6 @@ class HPOverlay:
             bar_y = row_y + OVERLAY_NAME_HEIGHT + OVERLAY_NAME_GAP
             pct = data.get("pct")
 
-            # Pick fill colour from HP thresholds (once per player)
             if pct is None:
                 fill_rgb = OVERLAY_COLOR_HIGH
             elif pct <= OVERLAY_LOW_THRESHOLD:
@@ -1200,17 +1225,13 @@ class HPOverlay:
             fill_color = _rgb(fill_rgb, OVERLAY_BAR_ALPHA)
 
             for i in range(5):
-                seg_x = (OVERLAY_PADDING
-                         + i * (seg_w + OVERLAY_SEGMENT_GAP))
+                seg_x = OVERLAY_PADDING + i * (seg_w + OVERLAY_SEGMENT_GAP)
 
-                # Depleted (grey, translucent, rounded)
                 cr.set_source_rgba(0.32, 0.32, 0.35, OVERLAY_BAR_ALPHA)
-                self._rounded_rect(cr, seg_x, bar_y,
-                                   seg_w, OVERLAY_BAR_HEIGHT,
+                self._rounded_rect(cr, seg_x, bar_y, seg_w, OVERLAY_BAR_HEIGHT,
                                    OVERLAY_BAR_RADIUS)
                 cr.fill()
 
-                # Filled fraction for this segment
                 filled_frac = 0.0
                 if pct is not None:
                     seg_start_pct = i * 20
@@ -1224,11 +1245,9 @@ class HPOverlay:
                     cr.set_source_rgba(*fill_color)
                     self._rounded_rect(cr, seg_x, bar_y,
                                        seg_w * filled_frac,
-                                       OVERLAY_BAR_HEIGHT,
-                                       OVERLAY_BAR_RADIUS)
+                                       OVERLAY_BAR_HEIGHT, OVERLAY_BAR_RADIUS)
                     cr.fill()
 
-            # % value at the end of the bar
             pct_text = _overlay_pct_text(pct)
             cr.set_source_rgba(1, 1, 1, 1)
             cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL,
@@ -1236,8 +1255,7 @@ class HPOverlay:
             cr.set_font_size(12)
             ext = cr.text_extents(pct_text)
             text_x = OVERLAY_PADDING + OVERLAY_BAR_WIDTH + OVERLAY_PCT_GAP
-            text_y = (bar_y
-                      + (OVERLAY_BAR_HEIGHT - ext.height) / 2
+            text_y = (bar_y + (OVERLAY_BAR_HEIGHT - ext.height) / 2
                       - ext.y_bearing)
             cr.move_to(text_x, text_y)
             cr.show_text(pct_text)
@@ -1396,8 +1414,6 @@ if __name__ == "__main__":
                 }
                 print(hp_format_sample(sample, verbose=HP_VERBOSE,
                                        sender=sender_id), flush=True)
-
-            sharer.set_on_remote(on_remote)
 
             sharer.set_on_remote(on_remote)
             sharer.start()
